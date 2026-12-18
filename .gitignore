@@ -1,0 +1,6 @@
+*.o
+*.a
+*.so
+tmp_*
+.chant-cache/
+tests/json_test
