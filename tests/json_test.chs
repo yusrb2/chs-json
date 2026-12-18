@@ -72,3 +72,48 @@ test "stringify, pretty-print, and round-trip":
     doc2: MAP<TEXT, TEXT> = call parse([pretty])
     assert not call json_is_error([doc2])
     assert call stringify([doc2]) == [compact]
+
+test "type checks, get_path, defaults, and collection mutation":
+    src: TEXT = "{\"a\":{\"b\":[10,{\"c\":\"ok\"}],\"flag\":true,\"flt\":42.9}}"
+    doc: MAP<TEXT, TEXT> = call parse([src])
+    assert call is_object([doc])
+    assert not call is_array([doc])
+    assert call is_null(call json_null())
+    assert call is_bool(call json_bool(false))
+    assert call is_number(call json_from_number(7))
+    assert call is_string(call json_string("hi"))
+    assert call is_null(call json_from_number(0.0 / 0.0))
+    assert call is_null(call json_from_number(1.0 / 0.0))
+    assert call get_path([doc], "a.b.1.c").as_string() == "ok"
+    assert call get_path([doc], "a.b.0").as_int() is 10
+    assert call get_path([doc], "a.flt").as_int() is 42
+    assert call json_is_error(call get_path([doc], "a.missing.x"))
+    sub_a: MAP<TEXT, TEXT> = call get_field([doc], "a")
+    assert call get_bool_or([sub_a], "flag", false)
+    assert not call get_bool_or([sub_a], "absent", false)
+    assert call get_number_or([sub_a], "flt", 0) is 42.9
+    assert call get_number_or([sub_a], "absent", 99) is 99
+    assert call get_string_or([sub_a], "absent", "fallback") == "fallback"
+    assert call has_key([sub_a], "b")
+    assert not call has_key([sub_a], "z")
+    ks: LIST<TEXT> = call keys([sub_a])
+    assert count of [ks] is 3
+    assert call len([sub_a]) is 3
+    arr_items: LIST<TEXT> = call as_array(call get_field([sub_a], "b"))
+    assert count of [arr_items] is 2
+    obj_map: MAP<TEXT, TEXT> = call as_object([sub_a])
+    get [obj_map]["flag"] or "" -> [flag_raw]
+    assert [flag_raw] == "true"
+    mut built: MAP<TEXT, TEXT> = call parse("{}")
+    built = call set_field([built], "x", call json_from_number(1))
+    built = call set_field([built], "x", call json_from_number(2))
+    assert call get_number_or([built], "x", 0) is 2
+    mut arr: MAP<TEXT, TEXT> = call parse("[]")
+    arr = call push_item([arr], call json_string("one"))
+    arr = call push_item([arr], call json_string("two"))
+    assert call len([arr]) is 2
+    assert call get_index([arr], 1).as_string() == "two"
+    d_ok: MAP<TEXT, TEXT> = call parse_with_max_depth("[[1]]", 2)
+    assert not call json_is_error([d_ok])
+    d_err: MAP<TEXT, TEXT> = call parse_with_max_depth("[[[1]]]", 2)
+    assert call json_is_error([d_err])
