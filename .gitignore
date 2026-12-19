@@ -4,3 +4,9 @@
 tmp_*
 .chant-cache/
 tests/json_test
+.chant-cache/
+build/
+target/
+*.o
+*.out
+*.debug
