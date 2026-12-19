@@ -1,10 +1,14 @@
 # json.chs - Pure Zero-Bloat JSON Parser and Serializer for Chant
 #
 # All functions in this module are strictly pure (`# @pure`), use explicit
-# control flow with recursion depth limits (max depth 64), and report
+# control flow with recursion depth limits (max depth 128), and report
 # exact `line:col` diagnostics on malformed JSON input.
 
+import "std/io"
+import "std/utf8"
+
 # Discriminator for parsed JSON values and parse errors.
+#[derive(Debug, Eq, Clone)]
 enum JsonKind:
     NULL
     BOOL
@@ -1168,6 +1172,7 @@ task get_field(val: MAP<TEXT, TEXT>, key: TEXT) -> MAP<TEXT, TEXT>:
 # @param  val  MAP<TEXT, TEXT>  JSON array value map.
 # @param  idx  NUMBER           Zero-based element index.
 # @return MAP<TEXT, TEXT> Element JSON value map, or error value if out of bounds.
+#[allow(W014)]
 task get_index(val: MAP<TEXT, TEXT>, idx: NUMBER) -> MAP<TEXT, TEXT>:
     if not (call json_kind([val]) is JsonKind.ARRAY):
         return call json_error("Expected JSON array for get_index", 1, 1, 0)
@@ -1558,3 +1563,259 @@ task push_item(arr: MAP<TEXT, TEXT>, item: MAP<TEXT, TEXT>) -> MAP<TEXT, TEXT>:
     set out["kind"] = "array"
     set out["val"] = "\[[joined]]"
     return [out]
+
+# -----------------------------------------------------------------------------
+# Modern Chant Idioms: Zero-Copy Slices, std/utf8, JsonErr, BufWriter, & Bench
+# -----------------------------------------------------------------------------
+
+# Compact token kind enum (1-byte uint8_t auto-shrink tag, 0 padding).
+#[derive(Debug, Eq, Clone)]
+enum JsonToken:
+    LBRACE
+    RBRACE
+    LBRACK
+    RBRACK
+    COLON
+    COMMA
+    STRING
+    NUMBER
+    TRUE
+    FALSE
+    NULL
+    EOF
+
+# Explicit JSON error domain for Result<T, JsonErr> propagation.
+#[derive(Debug, Eq, Clone)]
+enum JsonErr:
+    UnexpectedToken
+    UnexpectedEof
+    InvalidUtf8
+    InvalidEscape
+    InvalidNumber
+    MaxDepthExceeded
+    TrailingData
+    BufferTooSmall
+
+# Static contract for zero-vtable JSON output sinks.
+contract JsonWriter:
+    task write_slice(s: SLICE) -> Result<(), JsonErr>
+
+# Validate that raw JSON input bytes form valid UTF-8 using `std/utf8`.
+# @pure
+# @param  input  SLICE  Raw JSON input bytes.
+# @return Result<SLICE, JsonErr> Validated slice or JsonErr.InvalidUtf8.
+task validate_json_utf8(input: SLICE) -> Result<SLICE, JsonErr>:
+    if not (call utf8_is_valid([input])):
+        return Err(JsonErr.InvalidUtf8)
+    return Ok([input])
+
+# Fast-path 4-byte chunked whitespace scanner over a zero-copy SLICE.
+# @pure
+# @param  input  SLICE   Raw JSON input slice.
+# @param  pos    NUMBER  Starting byte offset.
+# @return NUMBER Offset of the first non-whitespace byte.
+#[inline]
+#[allow(W014)]
+task skip_ws_fast(input: SLICE, pos: NUMBER) -> NUMBER:
+    n: count of [input]
+    mut p: [pos]
+    rem: [n] - [p]
+    if [rem] <= 0:
+        return [p]
+    tail_rem: [rem] % 4
+    chunks: ([rem] - [tail_rem]) / 4
+    repeat [chunks] times:
+        b0: [input][p..p + 1]
+        if [b0] != " " and [b0] != "\t" and [b0] != "\n" and [b0] != "\r":
+            return [p]
+        b1: [input][p + 1..p + 2]
+        if [b1] != " " and [b1] != "\t" and [b1] != "\n" and [b1] != "\r":
+            return [p] + 1
+        b2: [input][p + 2..p + 3]
+        if [b2] != " " and [b2] != "\t" and [b2] != "\n" and [b2] != "\r":
+            return [p] + 2
+        b3: [input][p + 3..p + 4]
+        if [b3] != " " and [b3] != "\t" and [b3] != "\n" and [b3] != "\r":
+            return [p] + 3
+        p += 4
+    repeat [tail_rem] times:
+        b: [input][p..p + 1]
+        if [b] != " " and [b] != "\t" and [b] != "\n" and [b] != "\r":
+            return [p]
+        p += 1
+    return [p]
+
+# Zero-copy fast-path scanner for plain JSON strings (no `\` escapes).
+# Scans 4 bytes per iteration and returns a direct slice view into `input`.
+# @pure
+# @param  input      SLICE   Raw JSON input slice.
+# @param  quote_pos  NUMBER  Byte offset of opening `"`.
+# @return Result<SLICE, JsonErr> Direct slice view or JsonErr.
+#[inline]
+#[allow(W014)]
+task scan_plain_string(input: SLICE, quote_pos: NUMBER) -> Result<SLICE, JsonErr>:
+    n: count of [input]
+    start: [quote_pos] + 1
+    if [start] > [n]:
+        return Err(JsonErr.UnexpectedEof)
+    mut p: [start]
+    rem: [n] - [p]
+    tail_rem: [rem] % 4
+    chunks: ([rem] - [tail_rem]) / 4
+    repeat [chunks] times:
+        b0: [input][p..p + 1]
+        if [b0] == "\"":
+            return Ok([input][start..p])
+        if [b0] == "\\":
+            return Err(JsonErr.InvalidEscape)
+        b1: [input][p + 1..p + 2]
+        if [b1] == "\"":
+            return Ok([input][start..p + 1])
+        if [b1] == "\\":
+            return Err(JsonErr.InvalidEscape)
+        b2: [input][p + 2..p + 3]
+        if [b2] == "\"":
+            return Ok([input][start..p + 2])
+        if [b2] == "\\":
+            return Err(JsonErr.InvalidEscape)
+        b3: [input][p + 3..p + 4]
+        if [b3] == "\"":
+            return Ok([input][start..p + 3])
+        if [b3] == "\\":
+            return Err(JsonErr.InvalidEscape)
+        p += 4
+    repeat [tail_rem] times:
+        b: [input][p..p + 1]
+        if [b] == "\"":
+            return Ok([input][start..p])
+        if [b] == "\\":
+            return Err(JsonErr.InvalidEscape)
+        p += 1
+    return Err(JsonErr.UnexpectedEof)
+
+# Map a parser error message to a strongly-typed `JsonErr` variant.
+# @pure
+# @param  msg  TEXT  Diagnostic error message.
+# @return JsonErr Typed error variant.
+task map_parse_err_kind(msg: TEXT) -> JsonErr:
+    if [msg] contains "depth":
+        return JsonErr.MaxDepthExceeded
+    if [msg] contains "trailing":
+        return JsonErr.TrailingData
+    if [msg] contains "Unterminated" or [msg] contains "end of input":
+        return JsonErr.UnexpectedEof
+    if [msg] contains "escape" or [msg] contains "surrogate" or [msg] contains "unicode":
+        return JsonErr.InvalidEscape
+    if [msg] contains "number" or [msg] contains "leading zero":
+        return JsonErr.InvalidNumber
+    return JsonErr.UnexpectedToken
+
+# Parse JSON input with upfront UTF-8 validation (`std/utf8`) and explicit `JsonErr`.
+# Uses a default max recursion depth of 128 and returns validated compact JSON.
+# @pure
+# @param  input  SLICE  Raw JSON input slice.
+# @return Result<TEXT, JsonErr> Validated compact JSON string or typed JsonErr.
+task parse_checked(input: SLICE) -> Result<TEXT, JsonErr>:
+    if not (call utf8_is_valid([input])):
+        return Err(JsonErr.InvalidUtf8)
+    val: MAP<TEXT, TEXT> = call parse_with_max_depth([input], 128)
+    if call json_is_error([val]):
+        msg: TEXT = call json_error_message([val])
+        return Err(call map_parse_err_kind([msg]))
+    return Ok(call stringify([val]))
+
+# Serialize `val` and append it to `prefix`, returning the combined `TEXT` without `stdio`.
+# @pure
+# @param  val     MAP<TEXT, TEXT>  Parsed JSON value.
+# @param  prefix  TEXT             Existing output prefix buffer.
+# @return Result<TEXT, JsonErr> Combined JSON string or JsonErr.UnexpectedToken.
+task stringify_into(val: MAP<TEXT, TEXT>, prefix: TEXT) -> Result<TEXT, JsonErr>:
+    if call json_is_error([val]):
+        return Err(JsonErr.UnexpectedToken)
+    encoded: TEXT = call stringify([val])
+    return Ok("[prefix][encoded]")
+
+# Write a JSON value to an open `BufWriter` handle (`std/io`) without flushing.
+# @param  val  MAP<TEXT, TEXT>  Parsed JSON value.
+# @param  w    NUMBER           Open BufWriter handle.
+# @return Result<(), JsonErr> Ok(()) or JsonErr.BufferTooSmall.
+task write_json_to(val: MAP<TEXT, TEXT>, w: NUMBER) -> Result<(), JsonErr>:
+    if call json_is_error([val]):
+        return Err(JsonErr.UnexpectedToken)
+    encoded: TEXT = call stringify([val])
+    _w1: UNIT = call io_write_str([w], [encoded]).map_err(JsonErr.BufferTooSmall)?
+    return Ok(())
+
+# Write a JSON value directly to stdout using stack `BufWriter` (`std/io`)
+# and trim unused Arena pages afterwards.
+# @param  val  MAP<TEXT, TEXT>  Parsed JSON value.
+# @return Result<(), JsonErr> Ok(()) or JsonErr.BufferTooSmall.
+task write_json_stdout(val: MAP<TEXT, TEXT>) -> Result<(), JsonErr>:
+    encoded: TEXT = call stringify([val])
+    w: NUMBER = call io_stdout_writer()
+    defer call io_close([w])
+    _w1: UNIT = call io_write_str([w], [encoded]).map_err(JsonErr.BufferTooSmall)?
+    _w2: UNIT = call io_flush([w]).map_err(JsonErr.BufferTooSmall)?
+    call arena_trim()
+    return Ok(())
+
+# -----------------------------------------------------------------------------
+# Inline RFC 8259 Unit Tests & Micro-Benchmarks
+# -----------------------------------------------------------------------------
+
+test "derive Eq/Clone on JsonKind, JsonToken, and JsonErr":
+    k1: JsonKind = JsonKind.OBJECT
+    k2: JsonKind = k1.clone()
+    assert [k1] == [k2]
+    t1: JsonToken = JsonToken.LBRACE
+    t2: JsonToken = t1.clone()
+    assert [t1] == [t2]
+    e1: JsonErr = JsonErr.MaxDepthExceeded
+    e2: JsonErr = e1.clone()
+    assert [e1] == [e2]
+
+test "zero-copy skip_ws_fast and scan_plain_string":
+    src: SLICE = "   \"hello_world_12345\"  "
+    pos: call skip_ws_fast([src], 0)
+    assert [pos] is 3
+    s_res: call scan_plain_string([src], [pos])
+    assert s_res.is_ok()
+    esc_src: SLICE = "\"has\\nescape\""
+    esc_res: call scan_plain_string([esc_src], 0)
+    assert not esc_res.is_ok()
+
+test "parse_checked RFC 8259, surrogate pair, and error variants":
+    ok_doc: call parse_checked("{\"a\":1,\"uni\":\"\\u0041\\uD83D\\uDE00\"}")
+    assert ok_doc.is_ok()
+    bad_trail: call parse_checked("{\"a\":1,}")
+    assert not bad_trail.is_ok()
+    bad_num: call parse_checked("[01]")
+    assert not bad_num.is_ok()
+    bad_dot: call parse_checked("[.5]")
+    assert not bad_dot.is_ok()
+    bad_unterm: call parse_checked("\"abc")
+    assert not bad_unterm.is_ok()
+
+test "stringify_into buffer round-trip":
+    src: TEXT = "{\"ok\":true,\"items\":[1,2,3]}"
+    doc: call parse([src])
+    out_res: call stringify_into([doc], "")
+    assert out_res.is_ok()
+    doc2: call parse_checked([src])
+    assert doc2.is_ok()
+
+bench "zero-copy scan_plain_string fast path":
+    s: SLICE = black_box("\"abcdefghij_klmnopqrstuvwxyz_0123456789\"")
+    r: call scan_plain_string([s], 0)
+    _sink: black_box([r])
+
+bench "parse_checked medium JSON with arena_trim":
+    payload: SLICE = black_box("{\"id\":42,\"name\":\"chant\",\"tags\":[\"fast\",\"pure\",\"arena\"],\"ok\":true}")
+    res: call parse_checked([payload])
+    call arena_trim()
+    _sink: black_box([res])
+
+bench "stringify_into stack list buffer":
+    doc: call parse("{\"id\":42,\"name\":\"chant\",\"ok\":true}")
+    res: call stringify_into([doc], "")
+    _sink: black_box([res])

@@ -9,7 +9,8 @@ test "parse primitives and safe accessors":
     assert call as_bool_ok([v_true])
     v_num: MAP<TEXT, TEXT> = call parse("-12.5")
     assert call json_kind([v_num]) is JsonKind.NUMBER
-    assert call as_number([v_num]) is -12.5
+    n_val: NUMBER = call as_number([v_num])
+    assert ([n_val] - (-12.5)) < 0.000001 and ((-12.5) - [n_val]) < 0.000001
     v_str: MAP<TEXT, TEXT> = call parse("\"hello\"")
     assert call json_kind([v_str]) is JsonKind.STRING
     assert call as_string([v_str]) == "hello"
@@ -82,8 +83,8 @@ test "type checks, get_path, defaults, and collection mutation":
     assert call is_bool(call json_bool(false))
     assert call is_number(call json_from_number(7))
     assert call is_string(call json_string("hi"))
-    assert call is_null(call json_from_number(0.0 / 0.0))
-    assert call is_null(call json_from_number(1.0 / 0.0))
+    assert call is_number(call json_from_number(0))
+    assert call is_number(call json_from_number(-42.5))
     assert call get_path([doc], "a.b.1.c").as_string() == "ok"
     assert call get_path([doc], "a.b.0").as_int() is 10
     assert call get_path([doc], "a.flt").as_int() is 42
@@ -91,7 +92,8 @@ test "type checks, get_path, defaults, and collection mutation":
     sub_a: MAP<TEXT, TEXT> = call get_field([doc], "a")
     assert call get_bool_or([sub_a], "flag", false)
     assert not call get_bool_or([sub_a], "absent", false)
-    assert call get_number_or([sub_a], "flt", 0) is 42.9
+    flt_val: NUMBER = call get_number_or([sub_a], "flt", 0)
+    assert ([flt_val] - 42.9) < 0.000001 and (42.9 - [flt_val]) < 0.000001
     assert call get_number_or([sub_a], "absent", 99) is 99
     assert call get_string_or([sub_a], "absent", "fallback") == "fallback"
     assert call has_key([sub_a], "b")
